@@ -1,0 +1,236 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>CALL IT</title>
+<meta name="description" content="Answer the question, then call what your partner said.">
+<link rel="preconnect" href="https://fonts.googleapis.com"><link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Bricolage+Grotesque:opsz,wght@12..96,400;12..96,600;12..96,800&display=swap" rel="stylesheet">
+<link rel="stylesheet" href="style.css">
+<script src="https://cdn.jsdelivr.net/npm/peerjs@1.5.4/dist/peerjs.min.js"></script>
+</head>
+<body>
+<div class="wrap">
+  <header class="top"><div class="logo"><span class="dot" aria-hidden="true"></span>CALL IT</div><button class="btn ghost small hidden" id="leaveTop">Leave</button></header>
+  <main id="app" aria-live="polite"><p class="muted">Loading…</p></main>
+</div>
+<script src="common.js"></script>
+<script>
+(function(){
+"use strict";
+const leaveTop=document.getElementById("leaveTop");
+let peer=null, conn=null, V=null, code=null, name=null, retryTimer=null, retries=0, lastSig=null;
+const drafts={};
+const SID=(()=>{let s=store("l","callit-sid");if(!s){s=rid(16);store("l","callit-sid",s);}return s;})();
+function h(html){lastSig=null;app.innerHTML=html;}
+
+/* ---------- start ---------- */
+const urlCode=(new URLSearchParams(location.search).get("code")||"").toUpperCase().replace(/[^A-Z]/g,"").slice(0,5);
+const saved=store("l","callit-active");
+name=store("l","callit-name")||"";
+if(saved && (!urlCode || urlCode===saved) && name){ connect(saved); } else renderJoin(urlCode);
+
+function renderJoin(prefill,msg){
+  stop(); leaveTop.classList.add("hidden");
+  h(`<h1>Do you really know them?</h1>
+  <p class="muted">Answer the question, then call what your partner said. Your score is how close your call gets to their real answer.</p>
+  <div class="card stack">
+    <div><label for="nick">Your name</label><input type="text" id="nick" maxlength="24" autocomplete="nickname" placeholder="Sam" value="${esc(name)}"></div>
+    <div><label for="code">Game code</label><input type="text" id="code" class="code-input" maxlength="5" autocomplete="off" autocapitalize="characters" spellcheck="false" placeholder="ABCDE" value="${esc(prefill||"")}"></div>
+    <div class="err" id="joinErr" role="alert">${esc(msg||"")}</div>
+    <button class="btn primary block" id="joinBtn">Join game</button>
+  </div>
+  <p class="small muted">Get the code from whoever is hosting.</p>`);
+  const c=document.getElementById("code"),n=document.getElementById("nick"),err=document.getElementById("joinErr");
+  [c,n].forEach(el=>el.addEventListener("input",()=>{err.textContent="";}));
+  c.addEventListener("input",()=>{c.value=c.value.toUpperCase().replace(/[^A-Z]/g,"");});
+  const go=()=>{
+    const cv=c.value.trim(), nv=n.value.trim();
+    if(!nv){err.textContent="Enter your name so your partner knows it’s you.";n.focus();return;}
+    if(cv.length!==5){err.textContent="Enter the 5-letter game code.";c.focus();return;}
+    name=nv; store("l","callit-name",nv); connect(cv);
+  };
+  on("joinBtn","click",go);
+  [c,n].forEach(el=>el.addEventListener("keydown",e=>{if(e.key==="Enter")go();}));
+  (name?c:n).focus();
+}
+
+function stop(){
+  clearTimeout(retryTimer);
+  if(conn){try{conn.close();}catch(e){}} conn=null;
+  if(peer){try{peer.destroy();}catch(e){}} peer=null;
+}
+
+function connect(c){
+  stop(); code=c; V=null;
+  leaveTop.classList.remove("hidden");
+  h(`<div class="card"><div class="waiting"><span class="pulse" aria-hidden="true"></span><span>Connecting to game ${esc(c)}…</span></div></div>`);
+  if(typeof Peer==="undefined"){ h(`<div class="card"><h2>Can’t load the game</h2><p class="muted">Check your connection and reload the page.</p></div>`); return; }
+  peer=new Peer();
+  peer.on("open",()=>{
+    conn=peer.connect(PREFIX+c,{reliable:true});
+    const t=setTimeout(()=>{ if(conn && !conn.open) fail("timeout"); },9000);
+    conn.on("open",()=>{ clearTimeout(t); retries=0; conn.send({t:"join",sid:SID,name}); });
+    conn.on("data",onMsg);
+    conn.on("close",()=>{ if(conn) lost(); });
+    conn.on("error",()=>lost());
+  });
+  peer.on("error",e=>{ if(e && e.type==="peer-unavailable") fail("missing"); else if(e && (e.type==="network"||e.type==="server-error"||e.type==="socket-error"||e.type==="socket-closed")) lost(); });
+}
+function fail(kind){
+  if(kind==="missing"||kind==="timeout"){
+    if(V){ lost(); return; }
+    store("l","callit-active",null);
+    renderJoin(code, kind==="missing"?"No game is open with that code. Check the letters, and make sure the host still has the game open.":"Couldn’t reach that game. Check the code and try again.");
+  }
+}
+function lost(){
+  if(!code) return;
+  const c=code;
+  if(retries>20){ renderJoin(c,"Lost connection to the game. Join again when the host is back."); return; }
+  retries++;
+  banner("Reconnecting…");
+  clearTimeout(retryTimer);
+  retryTimer=setTimeout(()=>{ if(code===c) connect(c); }, Math.min(1000*retries,5000));
+}
+function banner(t){ const b=document.getElementById("banner"); if(b) b.textContent=t; else app.insertAdjacentHTML("afterbegin",`<div class="banner" id="banner" role="status">${esc(t)}</div>`); }
+
+leaveTop.addEventListener("click",()=>{
+  if(conn&&conn.open){ try{conn.send({t:"leave",sid:SID});}catch(e){} }
+  store("l","callit-active",null); const c=code; code=null; V=null;
+  setTimeout(()=>renderJoin(""),150);
+});
+
+function onMsg(m){
+  if(!m||typeof m!=="object") return;
+  if(m.t==="full"){ store("l","callit-active",null); const c=code; code=null; stop(); renderJoin(c,"That game already has two players."); return; }
+  if(m.t==="closed"){ store("l","callit-active",null); code=null; stop(); renderJoin("","The host ended that game."); return; }
+  if(m.t==="state"){ V=m.v; store("l","callit-active",code); render(); }
+}
+function send(m){ if(conn&&conn.open){ conn.send(m); return true;} return false; }
+
+/* ---------- render ---------- */
+function render(){
+  if(!V) return;
+  const me=V.me, them=other(me);
+  const meName=V.players[me]?V.players[me].name:name;
+  const themP=V.players[them];
+  const head=`<div class="row" style="justify-content:space-between;margin-bottom:14px">
+    <span class="who ${me}">You: ${esc(meName)}</span>
+    ${themP?`<span class="who ${them}">${themP.online?"":`<span class="off" title="Offline"></span>`}${esc(themP.name)}</span>`:""}</div>`;
+  const total=V.questions.length, cur=V.current;
+  if(!themP){
+    const tiles=code.split("").map(ch=>`<span>${esc(ch)}</span>`).join("");
+    const sig="wait|"+code; if(sig===lastSig) return;
+    h(`${head}<div class="card"><h2>Waiting for your partner</h2><p class="muted">Send them the link and this code. The game starts when they join.</p>
+      <div class="tiles" aria-label="Game code ${esc(code)}">${tiles}</div>
+      <div class="waiting" style="margin-top:14px"><span class="pulse" aria-hidden="true"></span><span class="muted">${esc(V.name)} • ${total} question${total===1?"":"s"}</span></div></div>`);
+    lastSig=sig; return;
+  }
+  const prog=`<div class="progress" aria-label="Question ${Math.min(cur+1,total)} of ${total}">${V.questions.map((_,i)=>`<i class="${i<cur?"done":i===cur?"now":""}"></i>`).join("")}</div>`;
+  if(cur>=total){ return renderFinal(head,me,them); }
+  const r=V.rounds[cur]||{};
+  const mine=r[me], theirs=r[them];
+  const q=V.questions[cur];
+  if(!mine||!mine.submitted) return renderAnswer(head,prog,me,them,themP.name,q,cur,total);
+  if(!r.revealed){
+    h(`${head}${prog}<div class="card"><p class="muted small" style="margin:0">Question ${cur+1} of ${total}</p><div class="q">${esc(q)}</div>
+      <div class="waiting" style="margin-top:16px"><span class="pulse" aria-hidden="true"></span><span>Locked in. Waiting for ${esc(themP.name)}…</span></div></div>
+      <p class="small muted">Answers reveal for both of you at the same time.</p>`);
+    return;
+  }
+  renderReveal(head,prog,me,them,meName,themP.name,q,cur,total,r);
+}
+
+function renderAnswer(head,prog,me,them,themName,q,i,total){
+  const myUsed=V.primUsed[me], theirUsed=V.primUsed[them];
+  const d=drafts[code+i]||(drafts[code+i]={answer:"",guess:"",prim:false,guessPrim:false});
+  if(myUsed) d.prim=false; if(theirUsed) d.guessPrim=false;
+  const sig=["ans",code,i,myUsed,theirUsed,d.prim,d.guessPrim,themName,V.players[them].online].join("|");
+  if(sig===lastSig) return;
+  const fa=document.activeElement&&document.activeElement.id;
+  h(`${head}${prog}
+  <div class="card stack">
+    <div><p class="muted small" style="margin:0">Question ${i+1} of ${total}</p><div class="q">${esc(q)}</div></div>
+    <div>
+      <label for="ans">Your answer</label>
+      <input type="text" id="ans" maxlength="140" placeholder="What do you really think?" value="${esc(d.answer)}" ${d.prim?"disabled":""}>
+      ${myUsed?`<div class="spent">You’ve used your PRIMITIVE! for this game.</div>`
+        :`<div class="or">or</div><button class="stamp" id="prim" aria-pressed="${d.prim}">${PRIM}</button>
+          <div class="note">${d.prim?"PRIMITIVE! selected. Tap again to undo.":"Think the question is too primitive? Press this instead of answering. One per game."}</div>`}
+      <div class="err" id="ansErr" role="alert"></div>
+    </div>
+    <div>
+      <label for="guess">Call it: what did ${esc(themName)} say?</label>
+      <input type="text" id="guess" maxlength="140" placeholder="Their answer" value="${esc(d.guess)}" ${d.guessPrim?"disabled":""}>
+      ${theirUsed?`<div class="spent">${esc(themName)} already used their PRIMITIVE!.</div>`
+        :`<div class="or">or</div><button class="chip" id="gprim" aria-pressed="${d.guessPrim}">${esc(themName)} pressed ${PRIM}</button>`}
+      <div class="err" id="guessErr" role="alert"></div>
+    </div>
+    <button class="btn primary block" id="submit">Lock in</button>
+  </div>`);
+  lastSig=sig;
+  if(fa){const el=document.getElementById(fa); if(el&&!el.disabled) el.focus();}
+  const ans=document.getElementById("ans"),guess=document.getElementById("guess");
+  ans.addEventListener("input",()=>{d.answer=ans.value;document.getElementById("ansErr").textContent="";});
+  guess.addEventListener("input",()=>{d.guess=guess.value;document.getElementById("guessErr").textContent="";});
+  on("prim","click",()=>{d.prim=!d.prim;document.getElementById("ansErr").textContent="";lastSig=null;render();const b=document.getElementById("prim");if(b)b.focus();});
+  on("gprim","click",()=>{d.guessPrim=!d.guessPrim;document.getElementById("guessErr").textContent="";lastSig=null;render();const b=document.getElementById("gprim");if(b)b.focus();});
+  const submit=()=>{
+    let ok=true;
+    if(!d.prim&&!d.answer.trim()){document.getElementById("ansErr").textContent="Enter your answer or press PRIMITIVE!.";ok=false;}
+    if(!d.guessPrim&&!d.guess.trim()){document.getElementById("guessErr").textContent="Enter your call for your partner’s answer.";ok=false;}
+    if(!ok) return;
+    if(!send({t:"submit",sid:SID,i,answer:d.prim?"":d.answer.trim(),primitive:!!d.prim,guess:d.guessPrim?"":d.guess.trim(),guessPrimitive:!!d.guessPrim})){
+      document.getElementById("guessErr").textContent="Not connected right now. Try again in a moment."; return;
+    }
+    const b=document.getElementById("submit"); b.disabled=true; b.textContent="Locking in…";
+  };
+  on("submit","click",submit);
+  [ans,guess].forEach(el=>el.addEventListener("keydown",e=>{if(e.key==="Enter")submit();}));
+}
+
+function show(p){ return p.primitive?PRIM:p.answer; }
+function showGuess(p){ return p.guessPrimitive?PRIM:p.guess; }
+
+function renderReveal(head,prog,me,them,meName,themName,q,i,total,r){
+  const sc=r.score;
+  const card=(slot,label,guess,answer,score,why)=>`<div class="reveal ${slot}">
+    <div class="row" style="justify-content:space-between;align-items:flex-end"><h3 style="margin:0">${label}</h3><div class="pct">${score}%</div></div>
+    <div class="pair"><div><small>Call</small>${esc(guess)}</div><div><small>Real answer</small>${esc(answer)}</div></div>
+    ${why?`<p class="small muted" style="margin:0">${esc(why)}</p>`:""}</div>`;
+  const imReady=!!r[me].ready, theyReady=!!r[them].ready, last=i===total-1;
+  h(`${head}${prog}
+  <div class="card"><p class="muted small" style="margin:0">Question ${i+1} of ${total}</p><div class="q" style="margin-bottom:14px">${esc(q)}</div>
+    ${card(me,"Your call",showGuess(r[me]),show(r[them]),sc[me],sc[me+"Why"])}
+    ${card(them,`${esc(themName)}’s call`,showGuess(r[them]),show(r[me]),sc[them],sc[them+"Why"])}
+    ${imReady?`<div class="waiting"><span class="pulse" aria-hidden="true"></span><span>Waiting for ${esc(themName)}…</span></div>`
+      :`<button class="btn primary block" id="next">${last?"See final scores":"Next question"}</button>`}
+  </div>`);
+  on("next","click",e=>{ if(send({t:"ready",sid:SID,i})){ e.currentTarget.disabled=true; } });
+}
+
+function renderFinal(head,me,them){
+  const qs=V.questions;
+  const avg=s=>{const v=V.rounds.map(r=>r&&r.score?r.score[s]:null).filter(x=>x!=null);return v.length?Math.round(v.reduce((a,b)=>a+b,0)/v.length):0;};
+  const list=s=>qs.map((q,i)=>{const r=V.rounds[i];return `<li><span>${esc(q)}</span><strong>${r&&r.score?r.score[s]:"–"}%</strong></li>`;}).join("");
+  const meName=V.players[me].name, themName=V.players[them].name;
+  const sig="final|"+code+"|"+JSON.stringify(V.rounds.map(r=>r&&r.score))+"|"+V.again[me]+"|"+V.again[them];
+  if(sig===lastSig) return;
+  h(`${head}
+  <h1>Final scores</h1>
+  <div class="card final ${me}"><h3>${esc(meName)}, you called ${esc(themName)}</h3><div class="big">${avg(me)}%</div><ul class="rounds">${list(me)}</ul></div>
+  <div class="card final ${them}"><h3>${esc(themName)} called you</h3><div class="big">${avg(them)}%</div><ul class="rounds">${list(them)}</ul></div>
+  <div class="stack">
+    ${V.again[me]?`<div class="card"><div class="waiting"><span class="pulse" aria-hidden="true"></span><span>Waiting for ${esc(themName)} to play again…</span></div></div>`
+      :`<button class="btn primary block" id="again">Play again together${V.again[them]?` (${esc(themName)} is in)`:""}</button>`}
+  </div>
+  <p class="small muted" style="text-align:center;margin-top:10px">Each score is the average of that player’s calls.</p>`);
+  lastSig=sig;
+  on("again","click",e=>{ if(send({t:"again",sid:SID})) e.currentTarget.disabled=true; });
+}
+})();
+</script>
+</body>
+</html>
