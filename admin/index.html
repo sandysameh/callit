@@ -16,10 +16,11 @@
   <main id="app" aria-live="polite"><p class="muted">Loading…</p></main>
 </div>
 <script src="../common.js"></script>
+<script src="../scoring.js"></script>
 <script>
 (function(){
 "use strict";
-const PIN_HASH="8e6185f1fe76e9956a7cbcfa4c70795914848c8ae11662cee6ba3b243c9561b8";
+const PIN_HASH="365cc90990f5a0602ad3c229304feb46f5c22a0caa701bd9ca2f6586ddf6a940";
 const STORE_KEY="callit-games";
 const lockBtn=document.getElementById("lock");
 let games=[];            // persisted game state
@@ -65,7 +66,7 @@ function boot(){
   lockBtn.classList.remove("hidden");
   if(typeof Peer==="undefined"){app.innerHTML=`<div class="card"><h2>Can’t load the game engine</h2><p class="muted">Check your connection and reload.</p></div>`;return;}
   load(); games.forEach(g=>{g.players.p1&&(g.players.p1.online=false);g.players.p2&&(g.players.p2.online=false);startPeer(g);});
-  render();
+  render(); loadModel().then(()=>games.forEach(g=>g.rounds.forEach((_,i)=>scoreRound(g,i))));
   window.addEventListener("beforeunload",e=>{if(games.some(g=>g.players.p1||g.players.p2)){e.preventDefault();e.returnValue="";}});
 }
 
@@ -147,11 +148,7 @@ function handle(g,c,m){
     const guess=gprim?"":String(m.guess||"").trim().slice(0,140);
     if(!prim&&!answer){sendTo(g,sid);return;} if(!gprim&&!guess){sendTo(g,sid);return;}
     r[s]={answer,primitive:prim,guess,guessPrimitive:gprim,submitted:true,ready:false};
-    if(r[them]&&r[them].submitted){
-      const a=score(r.p1,r.p2), b=score(r.p2,r.p1);
-      r.score={p1:a.score,p1Why:a.why,p2:b.score,p2Why:b.why}; r.revealed=true;
-    }
-    save(); broadcast(g); return;
+    save(); broadcast(g); scoreRound(g,cur); return;
   }
   if(m.t==="ready"){
     if(m.i!==cur)return; const r=g.rounds[cur]; if(!r.revealed||!r[s])return;
@@ -166,40 +163,48 @@ function handle(g,c,m){
 }
 
 /* ---------- scoring ---------- */
-const STOP=new Set("a an the my i im i'm is am are to of and or in on at for with it its be would will like really probably definitely think maybe just so very go going get some any that this they their them he she his her you your me we our".split(" "));
-function norm(s){return String(s||"").toLowerCase().normalize("NFKD").replace(/[̀-ͯ]/g,"").replace(/[^a-z0-9\s]/g," ").replace(/\s+/g," ").trim();}
-function stem(w){if(w.length>4&&w.endsWith("ing"))return w.slice(0,-3);if(w.length>3&&w.endsWith("ies"))return w.slice(0,-3)+"y";if(w.length>3&&w.endsWith("es"))return w.slice(0,-2);if(w.length>3&&w.endsWith("s"))return w.slice(0,-1);if(w.length>3&&w.endsWith("ed"))return w.slice(0,-2);return w;}
-function words(s){const all=norm(s).split(" ").filter(Boolean);const k=all.filter(w=>!STOP.has(w));return (k.length?k:all).map(stem);}
-function lev(a,b){if(a===b)return 0;const m=a.length,n=b.length;if(!m)return n;if(!n)return m;let prev=Array.from({length:n+1},(_,j)=>j);for(let i=1;i<=m;i++){const cur=[i];for(let j=1;j<=n;j++)cur[j]=Math.min(prev[j]+1,cur[j-1]+1,prev[j-1]+(a[i-1]===b[j-1]?0:1));prev=cur;}return prev[n];}
-function sim(a,b){const L=Math.max(a.length,b.length);return L?1-lev(a,b)/L:1;}
-function textScore(guess,answer){
-  const g=norm(guess),a=norm(answer);
-  if(!g||!a)return {score:0,why:"Nothing to compare."};
-  if(g===a)return {score:100,why:"Exact match."};
-  const G=words(guess),A=words(answer);
-  if(G.join(" ")===A.join(" "))return {score:100,why:"Same answer."};
-  let matched=0;const used=new Set();
-  G.forEach(w=>{let best=-1,bs=0;A.forEach((x,j)=>{if(used.has(j))return;const s=w===x?1:sim(w,x);if(s>bs){bs=s;best=j;}});if(best>=0&&bs>=0.8){used.add(best);matched+=bs;}});
-  const tok=matched/Math.max(G.length,A.length);
-  const whole=sim(g,a);
-  const contain=(G.length&&A.length)&&(A.join(" ").includes(G.join(" "))||G.join(" ").includes(A.join(" ")));
-  let s=Math.max(tok*100, whole>=0.7?whole*100:0, contain?80:0);
-  s=Math.round(Math.min(99,s));
-  let why = s>=90?"Almost exactly right.":s>=70?"Very close.":s>=40?"Partly right.":s>0?"A small overlap.":"Not a match.";
-  return {score:s,why};
+let embedder=null, modelState="off";
+async function loadModel(){
+  if(modelState==="loading"||modelState==="ready")return;
+  modelState="loading"; paint();
+  try{
+    const T=await import("https://cdn.jsdelivr.net/npm/@huggingface/transformers@3.8.1");
+    embedder=await T.pipeline("feature-extraction","Xenova/all-MiniLM-L6-v2",{dtype:"q8"});
+    modelState="ready";
+  }catch(e){ console.warn("[callit] meaning model unavailable",e); modelState="failed"; }
+  paint();
 }
-function score(guesser,answerer){
+async function cosine(a,b){
+  const out=await embedder([a,b],{pooling:"mean",normalize:true});
+  const v=out.tolist(); let c=0; for(let i=0;i<v[0].length;i++)c+=v[0][i]*v[1][i]; return c;
+}
+async function score(guesser,answerer){
   if(guesser.guessPrimitive&&answerer.primitive)return {score:100,why:"Called it: they pressed PRIMITIVE!."};
   if(guesser.guessPrimitive)return {score:0,why:"They answered instead of pressing PRIMITIVE!."};
   if(answerer.primitive)return {score:0,why:"They pressed PRIMITIVE!, so there was no answer to call."};
-  return textScore(guesser.guess,answerer.answer);
+  const w=CallItScore.wordScore(guesser.guess,answerer.answer);
+  if(w.score>=100||!embedder) return w;
+  try{ return CallItScore.combine(w, CallItScore.meaningFromCosine(await cosine(guesser.guess,answerer.answer))); }
+  catch(e){ return w; }
+}
+const scoring=new Set();
+async function scoreRound(g,i){
+  const r=g.rounds[i], key=g.code+":"+i;
+  if(r.revealed||scoring.has(key)||!(r.p1&&r.p1.submitted&&r.p2&&r.p2.submitted))return;
+  scoring.add(key);
+  if(modelState==="loading"){ for(let k=0;k<40&&modelState==="loading";k++) await new Promise(res=>setTimeout(res,500)); }
+  const [a,b]=await Promise.all([score(r.p1,r.p2),score(r.p2,r.p1)]);
+  scoring.delete(key);
+  if(!games.includes(g)||r.revealed)return;
+  r.score={p1:a.score,p1Why:a.why,p2:b.score,p2Why:b.why}; r.revealed=true;
+  save(); broadcast(g);
 }
 
 /* ---------- UI ---------- */
 let paintTimer=null;
 function paint(){clearTimeout(paintTimer);paintTimer=setTimeout(renderGames,40);}
 function render(){
-  app.innerHTML=`<div class="banner">Keep this tab open while people play. Games run from this browser, so closing it pauses them. Reopening picks up where you left off.</div>
+  app.innerHTML=`<div class="small muted" id="modelState" style="margin-bottom:8px"></div><div class="banner">Keep this tab open while people play. Games run from this browser, so closing it pauses them. Reopening picks up where you left off.</div>
   <h1>Host a game</h1>
   <div class="card stack">
     <div><label for="gname">Game name</label><input type="text" id="gname" maxlength="60" placeholder="Friday night" value="${esc(draft.name)}"></div>
@@ -231,6 +236,8 @@ function create(){
 }
 function linkFor(g){return siteBase+"?code="+g.code;}
 function renderGames(){
+  const ms=document.getElementById("modelState");
+  if(ms) ms.textContent={loading:"Loading meaning-based scoring… (first time takes a moment)",ready:"Meaning-based scoring is on.",failed:"Meaning-based scoring couldn’t load, so answers are scored by words and synonyms.",off:""}[modelState]||"";
   const box=document.getElementById("glist"); if(!box)return;
   if(!games.length){box.innerHTML=`<div class="card"><p class="muted" style="margin:0">No games yet. Create one above, then send the link to two players.</p></div>`;return;}
   const focused=document.activeElement&&document.activeElement.dataset&&document.activeElement.dataset.k;
