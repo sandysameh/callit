@@ -1,0 +1,269 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>CALL IT host</title>
+<meta name="robots" content="noindex,nofollow">
+<link rel="preconnect" href="https://fonts.googleapis.com"><link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Bricolage+Grotesque:opsz,wght@12..96,400;12..96,600;12..96,800&display=swap" rel="stylesheet">
+<link rel="stylesheet" href="../style.css">
+<script src="https://cdn.jsdelivr.net/npm/peerjs@1.5.4/dist/peerjs.min.js"></script>
+</head>
+<body>
+<div class="wrap">
+  <header class="top"><div class="logo"><span class="dot" aria-hidden="true"></span>CALL IT <span class="muted" style="font-weight:600;font-size:16px">host</span></div><button class="btn ghost small hidden" id="lock">Lock</button></header>
+  <main id="app" aria-live="polite"><p class="muted">Loading…</p></main>
+</div>
+<script src="../common.js"></script>
+<script>
+(function(){
+"use strict";
+const PIN_HASH="8e6185f1fe76e9956a7cbcfa4c70795914848c8ae11662cee6ba3b243c9561b8";
+const STORE_KEY="callit-games";
+const lockBtn=document.getElementById("lock");
+let games=[];            // persisted game state
+const live={};           // code -> {peer, conns:{sid:conn}, status}
+let draft={name:"",qs:["What’s your favorite food?","Where would you go for a free week off?","What’s one thing you can’t live without?"]};
+const siteBase=new URL("../",location.href).href;
+
+async function sha(s){const b=await crypto.subtle.digest("SHA-256",new TextEncoder().encode(s));return Array.from(new Uint8Array(b)).map(x=>x.toString(16).padStart(2,"0")).join("");}
+
+/* ---------- gate ---------- */
+(async function(){
+  if(store("l","callit-host")===PIN_HASH) return boot();
+  renderGate();
+})();
+function renderGate(msg){
+  lockBtn.classList.add("hidden");
+  app.innerHTML=`<h1>Host only</h1><p class="muted">Enter the host PIN to create and run games.</p>
+  <div class="card stack"><div><label for="pin">Host PIN</label><input type="text" id="pin" inputmode="numeric" autocomplete="off" maxlength="20" placeholder="6 digits"></div>
+  <div class="err" id="pinErr" role="alert">${esc(msg||"")}</div><button class="btn primary block" id="unlock">Unlock</button></div>
+  <p class="small muted">Players don’t need this page. Send them the main link instead: <a href="${esc(siteBase)}" style="color:inherit">${esc(siteBase)}</a></p>`;
+  const pin=document.getElementById("pin");
+  pin.addEventListener("input",()=>{document.getElementById("pinErr").textContent="";});
+  const go=async()=>{
+    const v=pin.value.trim();
+    if(!v){document.getElementById("pinErr").textContent="Enter the host PIN.";return;}
+    if(await sha("CALLIT-"+v)===PIN_HASH){store("l","callit-host",PIN_HASH);boot();}
+    else{document.getElementById("pinErr").textContent="That PIN isn’t right.";pin.select();}
+  };
+  on("unlock","click",go); pin.addEventListener("keydown",e=>{if(e.key==="Enter")go();}); pin.focus();
+}
+lockBtn.addEventListener("click",()=>{store("l","callit-host",null);location.reload();});
+
+/* ---------- state ---------- */
+function load(){try{games=JSON.parse(store("l",STORE_KEY)||"[]")||[];}catch(e){games=[];}}
+function save(){store("l",STORE_KEY,JSON.stringify(games));}
+function newCode(){const a="ABCDEFGHJKLMNPQRSTUVWXYZ";let s;do{s="";for(let i=0;i<5;i++)s+=a[Math.floor(Math.random()*a.length)];}while(games.some(g=>g.code===s));return s;}
+function blankRounds(n){return Array.from({length:n},()=>({p1:null,p2:null,score:null,revealed:false}));}
+function currentOf(g){for(let i=0;i<g.questions.length;i++){const r=g.rounds[i];if(!(r.p1&&r.p1.ready&&r.p2&&r.p2.ready))return i;}return g.questions.length;}
+function primUsedBefore(g,slot,upto){for(let i=0;i<upto;i++){const r=g.rounds[i];if(r[slot]&&r[slot].primitive)return true;}return false;}
+function slotOf(g,sid){for(const s of ["p1","p2"])if(g.players[s]&&g.players[s].sid===sid)return s;return null;}
+
+function boot(){
+  lockBtn.classList.remove("hidden");
+  if(typeof Peer==="undefined"){app.innerHTML=`<div class="card"><h2>Can’t load the game engine</h2><p class="muted">Check your connection and reload.</p></div>`;return;}
+  load(); games.forEach(g=>{g.players.p1&&(g.players.p1.online=false);g.players.p2&&(g.players.p2.online=false);startPeer(g);});
+  render();
+  window.addEventListener("beforeunload",e=>{if(games.some(g=>g.players.p1||g.players.p2)){e.preventDefault();e.returnValue="";}});
+}
+
+/* ---------- networking ---------- */
+function startPeer(g,attempt){
+  attempt=attempt||0;
+  const L=live[g.code]||(live[g.code]={peer:null,conns:{},status:"starting"});
+  L.status="starting"; paint();
+  const p=new Peer(PREFIX+g.code);
+  L.peer=p;
+  p.on("open",()=>{L.status="open";paint();});
+  p.on("disconnected",()=>{L.status="reconnecting";paint();setTimeout(()=>{try{if(!p.destroyed)p.reconnect();}catch(e){}},1500);});
+  p.on("error",e=>{
+    if(e&&e.type==="unavailable-id"){
+      try{p.destroy();}catch(x){}
+      if(attempt<8){L.status="reconnecting";paint();setTimeout(()=>{if(games.includes(g))startPeer(g,attempt+1);},4000);}
+      else{L.status="taken";paint();}
+    } else if(e&&(e.type==="network"||e.type==="server-error"||e.type==="socket-error")){L.status="reconnecting";paint();}
+  });
+  p.on("connection",c=>{
+    c.on("data",m=>handle(g,c,m));
+    c.on("close",()=>dropConn(g,c));
+    c.on("error",()=>dropConn(g,c));
+  });
+}
+function dropConn(g,c){
+  const L=live[g.code]; if(!L)return;
+  for(const sid in L.conns) if(L.conns[sid]===c){delete L.conns[sid];const s=slotOf(g,sid);if(s){g.players[s].online=false;save();broadcast(g);}}
+  paint();
+}
+function sendTo(g,sid){
+  const L=live[g.code]; const c=L&&L.conns[sid]; if(!c||!c.open)return;
+  const s=slotOf(g,sid); if(!s)return;
+  try{c.send({t:"state",v:viewFor(g,s)});}catch(e){}
+}
+function broadcast(g){ for(const s of ["p1","p2"]) if(g.players[s]) sendTo(g,g.players[s].sid); paint(); }
+
+function viewFor(g,me){
+  const them=other(me), cur=currentOf(g);
+  const rounds=g.rounds.map((r,i)=>{
+    if(i>cur) return null;
+    if(r.revealed) return {p1:pub(r.p1),p2:pub(r.p2),score:r.score,revealed:true};
+    const o={revealed:false}; o[me]=r[me]?pub(r[me]):null; o[them]=r[them]&&r[them].submitted?{submitted:true}:null; return o;
+  });
+  const P=s=>g.players[s]?{name:g.players[s].name,online:!!g.players[s].online}:null;
+  return {name:g.name,questions:g.questions,current:cur,me,players:{p1:P("p1"),p2:P("p2")},rounds,
+    primUsed:{[me]:primUsedBefore(g,me,cur),[them]:primUsedBefore(g,them,cur)},
+    again:{p1:!!g.again.p1,p2:!!g.again.p2}};
+}
+function pub(x){return x?{answer:x.answer,primitive:!!x.primitive,guess:x.guess,guessPrimitive:!!x.guessPrimitive,submitted:!!x.submitted,ready:!!x.ready}:null;}
+
+function handle(g,c,m){
+  if(!m||typeof m!=="object"||typeof m.sid!=="string")return;
+  const L=live[g.code]; const sid=m.sid.slice(0,40);
+  if(m.t==="join"){
+    const nm=String(m.name||"").trim().slice(0,24)||"Player";
+    let s=slotOf(g,sid);
+    if(!s){ s=!g.players.p1?"p1":(!g.players.p2?"p2":null);
+      if(!s){try{c.send({t:"full"});}catch(e){} setTimeout(()=>{try{c.close();}catch(e){}},300);return;}
+      g.players[s]={sid,name:nm,online:true};
+    } else { g.players[s].name=nm; g.players[s].online=true; }
+    const old=L.conns[sid]; if(old&&old!==c){try{old.close();}catch(e){}}
+    L.conns[sid]=c; save(); broadcast(g); return;
+  }
+  const s=slotOf(g,sid); if(!s||L.conns[sid]!==c)return;
+  const them=other(s), cur=currentOf(g);
+  if(m.t==="leave"){
+    const started=g.rounds.some(r=>r.p1||r.p2);
+    delete L.conns[sid];
+    if(!started) g.players[s]=null; else g.players[s].online=false;
+    save(); broadcast(g); return;
+  }
+  if(m.t==="submit"){
+    if(m.i!==cur||cur>=g.questions.length)return;
+    const r=g.rounds[cur]; if(r[s]&&r[s].submitted){sendTo(g,sid);return;}
+    const prim=!!m.primitive && !primUsedBefore(g,s,cur);
+    const gprim=!!m.guessPrimitive && !primUsedBefore(g,them,cur);
+    const answer=prim?"":String(m.answer||"").trim().slice(0,140);
+    const guess=gprim?"":String(m.guess||"").trim().slice(0,140);
+    if(!prim&&!answer){sendTo(g,sid);return;} if(!gprim&&!guess){sendTo(g,sid);return;}
+    r[s]={answer,primitive:prim,guess,guessPrimitive:gprim,submitted:true,ready:false};
+    if(r[them]&&r[them].submitted){
+      const a=score(r.p1,r.p2), b=score(r.p2,r.p1);
+      r.score={p1:a.score,p1Why:a.why,p2:b.score,p2Why:b.why}; r.revealed=true;
+    }
+    save(); broadcast(g); return;
+  }
+  if(m.t==="ready"){
+    if(m.i!==cur)return; const r=g.rounds[cur]; if(!r.revealed||!r[s])return;
+    r[s].ready=true; save(); broadcast(g); return;
+  }
+  if(m.t==="again"){
+    if(currentOf(g)<g.questions.length)return;
+    g.again[s]=true;
+    if(g.again[them]){g.rounds=blankRounds(g.questions.length);g.again={p1:false,p2:false};g.plays=(g.plays||1)+1;}
+    save(); broadcast(g); return;
+  }
+}
+
+/* ---------- scoring ---------- */
+const STOP=new Set("a an the my i im i'm is am are to of and or in on at for with it its be would will like really probably definitely think maybe just so very go going get some any that this they their them he she his her you your me we our".split(" "));
+function norm(s){return String(s||"").toLowerCase().normalize("NFKD").replace(/[̀-ͯ]/g,"").replace(/[^a-z0-9\s]/g," ").replace(/\s+/g," ").trim();}
+function stem(w){if(w.length>4&&w.endsWith("ing"))return w.slice(0,-3);if(w.length>3&&w.endsWith("ies"))return w.slice(0,-3)+"y";if(w.length>3&&w.endsWith("es"))return w.slice(0,-2);if(w.length>3&&w.endsWith("s"))return w.slice(0,-1);if(w.length>3&&w.endsWith("ed"))return w.slice(0,-2);return w;}
+function words(s){const all=norm(s).split(" ").filter(Boolean);const k=all.filter(w=>!STOP.has(w));return (k.length?k:all).map(stem);}
+function lev(a,b){if(a===b)return 0;const m=a.length,n=b.length;if(!m)return n;if(!n)return m;let prev=Array.from({length:n+1},(_,j)=>j);for(let i=1;i<=m;i++){const cur=[i];for(let j=1;j<=n;j++)cur[j]=Math.min(prev[j]+1,cur[j-1]+1,prev[j-1]+(a[i-1]===b[j-1]?0:1));prev=cur;}return prev[n];}
+function sim(a,b){const L=Math.max(a.length,b.length);return L?1-lev(a,b)/L:1;}
+function textScore(guess,answer){
+  const g=norm(guess),a=norm(answer);
+  if(!g||!a)return {score:0,why:"Nothing to compare."};
+  if(g===a)return {score:100,why:"Exact match."};
+  const G=words(guess),A=words(answer);
+  if(G.join(" ")===A.join(" "))return {score:100,why:"Same answer."};
+  let matched=0;const used=new Set();
+  G.forEach(w=>{let best=-1,bs=0;A.forEach((x,j)=>{if(used.has(j))return;const s=w===x?1:sim(w,x);if(s>bs){bs=s;best=j;}});if(best>=0&&bs>=0.8){used.add(best);matched+=bs;}});
+  const tok=matched/Math.max(G.length,A.length);
+  const whole=sim(g,a);
+  const contain=(G.length&&A.length)&&(A.join(" ").includes(G.join(" "))||G.join(" ").includes(A.join(" ")));
+  let s=Math.max(tok*100, whole>=0.7?whole*100:0, contain?80:0);
+  s=Math.round(Math.min(99,s));
+  let why = s>=90?"Almost exactly right.":s>=70?"Very close.":s>=40?"Partly right.":s>0?"A small overlap.":"Not a match.";
+  return {score:s,why};
+}
+function score(guesser,answerer){
+  if(guesser.guessPrimitive&&answerer.primitive)return {score:100,why:"Called it: they pressed PRIMITIVE!."};
+  if(guesser.guessPrimitive)return {score:0,why:"They answered instead of pressing PRIMITIVE!."};
+  if(answerer.primitive)return {score:0,why:"They pressed PRIMITIVE!, so there was no answer to call."};
+  return textScore(guesser.guess,answerer.answer);
+}
+
+/* ---------- UI ---------- */
+let paintTimer=null;
+function paint(){clearTimeout(paintTimer);paintTimer=setTimeout(renderGames,40);}
+function render(){
+  app.innerHTML=`<div class="banner">Keep this tab open while people play. Games run from this browser, so closing it pauses them. Reopening picks up where you left off.</div>
+  <h1>Host a game</h1>
+  <div class="card stack">
+    <div><label for="gname">Game name</label><input type="text" id="gname" maxlength="60" placeholder="Friday night" value="${esc(draft.name)}"></div>
+    <div><label>Questions</label><div id="qlist" class="stack"></div><button class="btn ghost" id="addq" style="margin-top:8px">+ Add question</button></div>
+    <div class="err" id="adminErr" role="alert"></div>
+    <button class="btn primary block" id="create">Create game</button>
+  </div>
+  <h2 style="margin-top:28px">Your games</h2><div id="glist"></div>`;
+  drawQs();
+  document.getElementById("gname").addEventListener("input",e=>{draft.name=e.target.value;});
+  on("addq","click",()=>{draft.qs.push("");drawQs(true);});
+  on("create","click",create);
+  renderGames();
+}
+function drawQs(focusLast){
+  const box=document.getElementById("qlist");if(!box)return;
+  box.innerHTML=draft.qs.map((q,i)=>`<div class="qedit"><input type="text" data-i="${i}" maxlength="140" aria-label="Question ${i+1}" placeholder="Ask something personal" value="${esc(q)}">${draft.qs.length>1?`<button class="btn ghost" data-del="${i}" aria-label="Remove question ${i+1}">✕</button>`:""}</div>`).join("");
+  box.querySelectorAll("input").forEach(inp=>inp.addEventListener("input",e=>{draft.qs[+e.target.dataset.i]=e.target.value;document.getElementById("adminErr").textContent="";}));
+  box.querySelectorAll("[data-del]").forEach(b=>b.addEventListener("click",()=>{draft.qs.splice(+b.dataset.del,1);drawQs();}));
+  if(focusLast){const a=box.querySelectorAll("input");a[a.length-1].focus();}
+}
+function create(){
+  const qs=draft.qs.map(s=>s.trim()).filter(Boolean);
+  if(!qs.length){document.getElementById("adminErr").textContent="Add at least one question.";return;}
+  const g={code:newCode(),name:draft.name.trim()||"CALL IT game",questions:qs,players:{p1:null,p2:null},rounds:blankRounds(qs.length),again:{p1:false,p2:false},createdAt:Date.now()};
+  games.unshift(g); save(); startPeer(g);
+  draft.name=""; document.getElementById("gname").value="";
+  renderGames();
+}
+function linkFor(g){return siteBase+"?code="+g.code;}
+function renderGames(){
+  const box=document.getElementById("glist"); if(!box)return;
+  if(!games.length){box.innerHTML=`<div class="card"><p class="muted" style="margin:0">No games yet. Create one above, then send the link to two players.</p></div>`;return;}
+  const focused=document.activeElement&&document.activeElement.dataset&&document.activeElement.dataset.k;
+  box.innerHTML=games.map(g=>{
+    const L=live[g.code]||{status:"starting",conns:{}};
+    const cur=currentOf(g), total=g.questions.length;
+    const st={open:"Open for players",starting:"Starting…",reconnecting:"Reconnecting…",taken:"Code busy. Reload this page."}[L.status]||L.status;
+    const pl=s=>g.players[s]?`<span class="dotlive ${g.players[s].online?"":"off"}" aria-hidden="true"></span>${esc(g.players[s].name)}${g.players[s].online?"":" <span class=\"muted\">(offline)</span>"}`:`<span class="muted">Waiting…</span>`;
+    const rows=g.questions.map((q,i)=>{const r=g.rounds[i];const cell=s=>{const x=r[s];if(r.score)return `${r.score[s]}%`;if(i!==cur)return "–";return x&&x.submitted?"Locked in":"Thinking…";};
+      return `<tr><td>${i+1}. ${esc(q)}</td><td>${cell("p1")}</td><td>${cell("p2")}</td></tr>`;}).join("");
+    const avg=s=>{const v=g.rounds.map(r=>r.score&&r.score[s]).filter(x=>x!=null);return v.length?Math.round(v.reduce((a,b)=>a+b,0)/v.length)+"%":"–";};
+    const tiles=g.code.split("").map(c=>`<span>${c}</span>`).join("");
+    return `<div class="card stack">
+      <div class="row" style="justify-content:space-between"><h3 style="margin:0;overflow-wrap:anywhere">${esc(g.name)}</h3><span class="small muted">${esc(st)}</span></div>
+      <div class="tiles sm" style="justify-content:flex-start" aria-label="Code ${g.code}">${tiles}</div>
+      <div class="linkbox"><input type="text" readonly value="${esc(linkFor(g))}" aria-label="Player link for ${esc(g.code)}" data-k="link-${g.code}"><button class="btn" data-copy="${g.code}">Copy</button></div>
+      <table class="status"><tr><th>${cur>=total?"Done":"Question "+(cur+1)+" of "+total}</th><th>${pl("p1")}</th><th>${pl("p2")}</th></tr>${rows}
+      <tr><td><strong>Final</strong></td><td><strong>${avg("p1")}</strong></td><td><strong>${avg("p2")}</strong></td></tr></table>
+      <div class="row"><button class="btn ghost danger" data-end="${g.code}">End game</button></div></div>`;
+  }).join("");
+  box.querySelectorAll("[data-copy]").forEach(b=>b.addEventListener("click",async()=>{
+    const g=games.find(x=>x.code===b.dataset.copy); const t=linkFor(g);
+    try{await navigator.clipboard.writeText(t);b.textContent="Copied";}catch(e){const i=b.previousElementSibling;i.select();b.textContent="Select and copy";}
+    setTimeout(()=>{if(b.isConnected)b.textContent="Copy";},1500);
+  }));
+  box.querySelectorAll("[data-end]").forEach(b=>b.addEventListener("click",()=>{
+    if(b.dataset.confirm!=="1"){b.dataset.confirm="1";b.textContent="Tap again to end";setTimeout(()=>{if(b.isConnected){b.dataset.confirm="";b.textContent="End game";}},3000);return;}
+    const code=b.dataset.end; const L=live[code];
+    if(L){Object.values(L.conns).forEach(c=>{try{c.send({t:"closed"});}catch(e){}});setTimeout(()=>{try{L.peer.destroy();}catch(e){}},400);delete live[code];}
+    games=games.filter(g=>g.code!==code); save(); renderGames();
+  }));
+}
+})();
+</script>
+</body>
+</html>
